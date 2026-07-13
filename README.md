@@ -1,44 +1,73 @@
-# Agent Runtime (MVP)
+# use-claude
 
-一个用于管理 AI CLI Worker 的轻量级 Runtime。当前保留的主方向是
-**visible-only**：在真实 Windows Terminal 中直接运行 Claude。
+`use-claude` 是一个给 Codex / 主会话使用的 skill，用来把真实项目任务委派给
+Claude 的可见会话执行。它默认走 **visible session + execute-first** 工作流：
+先把任务转成可执行 payload，立即启动 Claude visible 会话；只有启动失败或等待异常时，
+才回头做诊断。
 
 > 详见 [docs/Architecture Design.md](docs/Architecture Design.md) 与 [docs/task.md](docs/task.md)
 
+它由两部分组成：
+
+- `SKILL.md`：定义何时命中 `use-claude`、如何从自然语言转成委派动作
+- `runtime/`：真正执行 `start visible / wait visible / followup / list` 的本地 runtime
+
 当前推荐主链路：
 
-- `visible mode`：通过真实 Windows Terminal 直接运行 Claude，优先保证 TUI 清晰可读
-- `wait-visible-session`：对已启动的 visible 会话按 `session_id/run_id` 做长期状态跟踪
+- `start visible`：通过真实 Windows Terminal 启动 Claude visible 会话
+- `wait-visible-session`：对已启动会话按 `session_id/run_id` 做长期状态跟踪
+- `followup visible`：向既有会话继续补充任务，而不是反复新开窗口
+
+适合场景：
+
+- 你希望“使用 claude 执行”某个真实项目任务
+- 任务较长，可能暂停在 `approval` / `input`
+- 你希望保留可见终端，并在必要时人工接管
+- 你希望主会话只负责派发、等待、验收，而不是同步卡住整个过程
 
 ## 文件结构
 
-```
-agent-runtime/
-├── delegate.py          # 入口：hidden/visible 分流、新开 WT 标签页、等待并回传结果
-├── worker_manager.py    # Worker 管理器：编排生命周期 + 通过 logger 写历史
-├── claude_worker.py     # hidden mode 核心：ConPTY 启动 pwsh+claude，转发 IO，注入提示，完成判定
-├── visible_worker.py    # visible mode 核心：真实终端直连 Claude，写 heartbeat/status/result
-├── task_manager.py      # 任务文件管理：登记 .agent/tasks/task-NNN.md、生成注入提示
-├── config.py            # 统一配置：路径/工作目录/超时/终端尺寸/行为开关
-├── logger.py            # 统一日志：运行日志、Worker History、父子结果文件 IPC
-├── requirements.txt     # 依赖（pywinpty）
-├── logs/                # Worker 运行日志（PTY 原始输出，自动生成）
-└── .agent/
-    ├── tasks/           # 登记后的 task-NNN.md
-    └── history/         # 每次 Worker 执行的历史记录（含清洗后的 Summary）
+```text
+use-claude/
+├── SKILL.md              # skill 入口：触发条件、推荐工作流、输出要求
+├── README.md             # 面向使用者的说明
+├── PROJECT_INTRO.md      # 项目定位与背景介绍
+├── runtime/
+│   ├── delegate.py       # runtime 入口：start/wait/followup/list
+│   ├── visible_worker.py # visible mode 核心：真实终端直连 Claude
+│   ├── claude_worker.py  # hidden mode 核心：ConPTY 自动化
+│   ├── task_manager.py   # task 文本 / task 文件登记与注入提示生成
+│   ├── visible_protocol.py
+│   ├── config.py
+│   ├── logger.py
+│   └── worker_manager.py
+├── tests/                # wait-visible-session / sidecar / session reuse 测试
+├── docs/                 # 设计文档与审计记录
+├── logs/                 # 运行日志（自动生成）
+└── .agent/history/       # 历史执行记录与摘要（自动生成）
 ```
 
-## 模块职责
+## 核心工作流
+
+| 动作 | 说明 |
+|------|------|
+| `start visible` | 启动一个新的 Claude visible 会话，或按 `session_id` 复用现有会话 |
+| `wait visible` | 长时间等待某个会话到达 `review/approval/input/handoff/exit` |
+| `followup visible` | 向指定会话追加验收反馈或补充任务 |
+| `list visible` | 查看当前项目下有哪些活动中的 visible 会话 |
+
+## runtime 主要模块
 
 | 模块 | 职责 |
 |------|------|
-| `delegate.py` | 入口；命令行解析；负责 visible 启动、session registry、wait/watch、followup 与完成收口 |
-| `worker_manager.py` | hidden mode 下创建 `ClaudeWorker`、编排生命周期、通过 `logger` 写历史 |
-| `claude_worker.py` | hidden mode：ConPTY 启动 pwsh+claude；PTY 输出实时转发到 stdout；stdin 转发实现接管；注入提示；完成判定；干净退出 |
-| `visible_worker.py` | visible mode：在真实终端中直接启动 Claude，并写 heartbeat/status/result 供父进程感知 |
-| `task_manager.py` | 登记任务文件、生成注入提示语 |
-| `config.py` | 集中持有所有运行参数（Claude/PowerShell 路径、工作目录、超时、终端尺寸、行为开关、目录） |
-| `logger.py` | 运行日志落盘、Worker History、父子进程结果文件 IPC |
+| `runtime/delegate.py` | 入口；命令行解析；负责 visible 启动、session registry、wait/watch、followup 与完成收口 |
+| `runtime/worker_manager.py` | hidden mode 下创建 `ClaudeWorker`、编排生命周期、通过 `logger` 写历史 |
+| `runtime/claude_worker.py` | hidden mode：ConPTY 启动 pwsh+claude；PTY 输出实时转发到 stdout；stdin 转发实现接管；注入提示；完成判定；干净退出 |
+| `runtime/visible_worker.py` | visible mode：在真实终端中直接启动 Claude，并写 heartbeat/status/result 供父进程感知 |
+| `runtime/task_manager.py` | 登记任务文件、生成注入提示语 |
+| `runtime/visible_protocol.py` | visible 会话状态、sidecar 与 registry 协议相关逻辑 |
+| `runtime/config.py` | 集中持有所有运行参数（Claude/PowerShell 路径、工作目录、超时、终端尺寸、行为开关、目录） |
+| `runtime/logger.py` | 运行日志落盘、Worker History、父子进程结果文件 IPC |
 
 ## Summary / History / 结果文件 的当前行为
 
@@ -61,32 +90,34 @@ agent-runtime/
 - `pywinpty`（提供 ConPTY）
 
 ```powershell
-pip install -r requirements.txt
+pip install pywinpty
 ```
 
-## 完整运行示例
+如果你是从**别的项目目录**调用这个 skill 附带的 runtime，推荐总是使用
+`runtime/delegate.py` 的绝对路径，并把目标仓库通过 `--project` 传入。
 
-### 方式一：委派一个已有的 task.md（推荐，Codex 调用方式）
+## 完整运行示例（runtime 层）
+
+### 方式一：启动一个新的 visible 会话（推荐）
 
 ```powershell
-python delegate.py --task .agent/tasks/example-task.md --project .
+python runtime/delegate.py --task .agent/tasks/example-task.md --project . --mode visible
 ```
 
 行为：
 1. 打开一个新的 Windows Terminal 标签页（标题 `Claude Worker: Agent Runtime`）
 2. 在新标签页中启动 PowerShell 7，进入 `--project` 目录
-3. 启动 `claude`，等待就绪
-4. 自动注入：`请阅读 <绝对路径>/task-NNN.md 后开始工作`
-5. 实时显示 Claude 的 Reading / Searching / Editing 过程
-6. Claude 完成后自动 `/exit`；任务确实完成且干净退出时父进程返回 `ExitCode 0`，
-   否则（注入失败 / 卡欢迎页 / 长时间无响应）返回非 0
+3. 在标签页里启动 `visible_worker.py`
+4. `visible_worker.py` 直接启动真实 Claude
+5. 自动注入首轮任务提示，并把当前 turn sidecar 路径一并下发
+6. 默认等待策略是 `startup`：父进程只等待到会话稳定启动，然后尽快返回
 
-> 在新标签页中你可以随时直接键入内容接管 Claude（输入会转发到 PTY）。
+> 这一步的重点是“把会话成功交接出去”，不是同步等它最终完成。
 
-### 方式二：直接委派一段任务描述
+### 方式二：直接委派一段自然语言任务
 
 ```powershell
-python delegate.py --task "在项目根目录创建 hello.py，打印 Hello from Claude Worker" --project .
+python runtime/delegate.py --task "在项目根目录创建 hello.py，打印 Hello from Claude Worker" --project . --mode visible
 ```
 
 会自动生成 `.agent/tasks/task-NNN.md`。
@@ -94,39 +125,10 @@ python delegate.py --task "在项目根目录创建 hello.py，打印 Hello from
 > `--project` 必须指向**已存在**的目录，否则会在开新标签页时报 `0x8007010b 目录名无效`。
 > 指向非本仓库的目录时，还需先解决 Claude 的 workspace trust（见下文「用到其它项目时」）。
 
-### 方式三：不开新标签页（在当前终端直接运行，便于调试）
+### 方式三：wait-visible-session（长期盯结果）
 
 ```powershell
-python delegate.py --task .agent/tasks/example-task.md --project . --no-new-tab
-```
-
-### 方式四：visible mode（当前推荐）
-
-```powershell
-python delegate.py --task .agent/tasks/example-task.md --project . --mode visible
-```
-
-当前 visible mode 行为：
-
-1. `delegate.py` 先登记任务文件
-2. 打开新的 Windows Terminal 标签页
-3. 在标签页里启动 `visible_worker.py`
-4. `visible_worker.py` 直接启动真实 Claude
-5. 自动注入首轮任务提示，并把当前 turn sidecar 路径一并下发
-6. 默认等待策略是 `startup`：父进程只等待到会话稳定启动，然后尽快返回
-7. 同项目再次调用 visible mode 时，不带 `--session-id` 默认新建会话；带 `--session-id` 时向指定会话 followup
-8. 真正长期盯结果时，应改用独立的 `wait-visible-session` 命令，而不是继续阻塞启动命令
-
-当前边界：
-
-- 不自动退出 Claude
-- 不自动关闭窗口
-- 同一 `project_dir` 默认支持最多 `3` 个活动 visible 会话
-
-### 方式五：wait-visible-session（长期盯结果）
-
-```powershell
-python delegate.py --project . --wait-visible-session --session-id visible-01
+python runtime/delegate.py --project . --wait-visible-session --session-id visible-01
 ```
 
 默认语义：
@@ -142,8 +144,8 @@ python delegate.py --project . --wait-visible-session --session-id visible-01
 也支持：
 
 ```powershell
-python delegate.py --project . --wait-visible-session --session-id visible-01 --wait-until approval
-python delegate.py --project . --wait-visible-session --run-id 20260710-165147-22196 --wait-timeout 900
+python runtime/delegate.py --project . --wait-visible-session --session-id visible-01 --wait-until approval
+python runtime/delegate.py --project . --wait-visible-session --run-id 20260710-165147-22196 --wait-timeout 900
 ```
 
 说明：
@@ -155,20 +157,109 @@ python delegate.py --project . --wait-visible-session --run-id 20260710-165147-2
 
 接口约定见 [docs/2026-07-09-visible-mode-skill-plugin-interface.md](docs/2026-07-09-visible-mode-skill-plugin-interface.md)。
 
+### 方式四：向已有 visible 会话追加 followup
+
+```powershell
+python runtime/delegate.py --task "根据验收意见修复 sidecar 收口问题" --project . --mode visible --session-id visible-01
+```
+
+适合：第二轮返修、补充说明、继续未完成任务。
+
+### 方式五：列出当前项目可复用的 visible 会话
+
+```powershell
+python runtime/delegate.py --project . --list-visible-sessions
+```
+
+适合：忘了 `session_id`，或要先判断应该 followup 还是重新启动。
+
+### 方式六：不开新标签页（调试 / 本地排查）
+
+```powershell
+python runtime/delegate.py --task .agent/tasks/example-task.md --project . --no-new-tab
+```
+
 ## Codex 集成
 
-Codex 作为 Leader，在需要 Coding 时执行：
+在 Codex 里，推荐把它当成一个“自然语言触发的 skill”，而不是让用户手写 runtime
+命令。只要用户明确表达类似：
 
-```
-python delegate.exe --task "<task.md 路径>" --project "<项目目录>"
+- `使用 claude 执行这个任务`
+- `用 claude 跑一下`
+- `交给 claude 做`
+- `继续让 claude 处理 visible-01 这个会话`
+
+Codex 就应该把请求转换成 `start visible / wait visible / followup / list visible` 之一。
+
+底层等价命令通常是：
+
+```powershell
+python runtime/delegate.py --task "<task.md 路径或任务文本>" --project "<项目目录>" --mode visible
 ```
 
 推荐拆成两步：
 
-1. `delegate.py --mode visible` 启动并拿到 `session_id/run_id`
-2. `delegate.py --wait-visible-session ...` 长期盯结果
+1. `runtime/delegate.py --mode visible` 启动并拿到 `session_id/run_id`
+2. `runtime/delegate.py --wait-visible-session ...` 长期盯结果
 
 这样更适合真实开发中的长任务、approval 停顿与多会话并行。
+
+### 在 Codex 中自然语言使用示例
+
+下面这些示例是**直接对 Codex 说的话**，不是 shell 命令。命中 `use-claude`
+skill 后，Codex 会把自然语言任务转换成 `runtime/delegate.py` 的启动 / 等待 /
+followup / list 调用。
+
+#### 1. 直接启动一个新的 Claude visible 会话
+
+```text
+使用 claude 执行这个任务：检查当前项目里 wait-visible-session 的实现和 README 是否一致，
+如果不一致就修正文档。请先启动 visible 会话，把 session_id 和 run_id 返回给我。
+```
+
+适合：长任务、文档修订、代码实现这类不想阻塞当前会话的工作。
+
+#### 2. 启动后立刻进入长期等待
+
+```text
+用 claude 跑一下这个任务：修复 visible mode 的一个 bug，工作目录就是当前仓库。
+启动后帮我持续等待到 review 完成，再把最终 summary、session_id、run_id 和状态告诉我。
+```
+
+适合：希望 Codex 自动完成 `start visible -> wait visible -> 汇报结果` 的场景。
+
+#### 3. 对已有会话追加 followup
+
+```text
+继续让 claude 处理 visible-01 这个会话：根据我刚才的验收意见，补上 README 里
+“在 Codex 中自然语言使用”的示例，并保持现有文档风格。
+```
+
+适合：同一个任务做第二轮返修、补充需求或继续未完成工作。
+
+#### 4. 只等待指定会话，不新开窗口
+
+```text
+帮我等待 visible-01 这个 Claude 会话，直到 review 完成为止。完成后把最终状态和摘要告诉我。
+```
+
+适合：你已经有 `session_id`，只想让 Codex 代为跟踪结果。
+
+#### 5. 先查看当前有哪些可复用会话
+
+```text
+帮我看看当前项目有哪些可复用的 Claude visible 会话；如果只有一个，顺便告诉我它的
+session_id、run_id 和当前状态。
+```
+
+适合：忘了会话编号，或者想判断应该 followup 还是重新启动。
+
+#### 推荐说法
+
+- 新任务尽量说清楚：目标、作用目录、是否要自动等待完成
+- 返修任务尽量带上：`session_id` 和新的验收要求
+- 如果任务可能暂停在人工确认，明确告诉 Codex：需要在 `approval` 或 `input`
+  状态时及时回报
 
 ## 关键设计点
 
@@ -183,8 +274,8 @@ python delegate.exe --task "<task.md 路径>" --project "<项目目录>"
 
 ## 参数说明
 
-```
-python delegate.py --help
+```powershell
+python runtime/delegate.py --help
 ```
 
 | 参数 | 默认 | 说明 |
@@ -196,7 +287,11 @@ python delegate.py --help
 | `--claude` | `claude` | Claude Code 命令 |
 | `--ready-timeout` | `60` | 等待 Claude 就绪秒数 |
 | `--completion-idle` | `12` | 判定完成的输出静默秒数 |
+| `--visible-startup-delay` | `3.0` | visible mode 下等待 Claude 输入框稳定后再注入任务的秒数 |
+| `--visible-detect-window` | `20.0` | visible mode 在启动关键阶段保留状态检测的秒数 |
 | `--visible-wait` | `startup` | visible new-tab 启动命令的等待策略：`startup` 或 `handoff` |
+| `--confirm-visible-complete` | off | 手动把当前 visible 会话标记为等待验收 |
+| `--list-visible-sessions` | off | 列出当前 `project` 下活动中的 visible 会话 |
 | `--wait-visible-session` | off | 阻塞等待指定 visible 会话达到目标状态 |
 | `--wait-until` | `review` | wait-visible-session 的目标状态：`review/approval/input/handoff/exit` |
 | `--wait-timeout` | `0` | wait-visible-session 超时秒数；`0` 表示不设超时 |
