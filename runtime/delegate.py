@@ -26,6 +26,7 @@ import argparse
 import base64
 import ctypes
 import hashlib
+import json
 import msvcrt
 import os
 import re
@@ -89,6 +90,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-auto-exit", action="store_true", help="不自动退出 Claude，保持会话直到手动退出")
     p.add_argument("--no-new-tab", action="store_true", help="不新开 Windows Terminal 标签页，直接在当前终端运行")
+    p.add_argument(
+        "--no-pretrust-workspace",
+        action="store_true",
+        help="visible mode 新建会话时不预先标记 --project 为已信任",
+    )
     p.add_argument("--child", action="store_true", help="（内部）表示已是新标签页中的子进程")
     p.add_argument("--result-file", default=None, help="（内部）子进程把结果写入该文件，供父进程读取")
     p.add_argument("--status-file", default=None, help="（内部）子进程心跳/状态文件，供父进程感知异常关闭")
@@ -151,8 +157,102 @@ _VISIBLE_STARTUP_TRANSIENT_STATES = {
     "Starting",
     "LaunchingClaude",
 }
-_VISIBLE_REVIEW_READY_STATE = "WaitingNextInstruction"
 _DEFAULT_MAX_VISIBLE_SESSIONS = 3
+
+
+def _claude_user_state_file() -> Path:
+    """返回 Claude Code 保存项目状态（含 workspace trust）的文件。"""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        return Path(config_dir).expanduser() / ".claude.json"
+    return Path.home() / ".claude.json"
+
+
+def _same_workspace_path(left: str, right: str) -> bool:
+    return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
+
+
+def _file_fingerprint(path: Path) -> tuple[int, int] | None:
+    try:
+        stat = path.stat()
+    except FileNotFoundError:
+        return None
+    return stat.st_mtime_ns, stat.st_size
+
+
+def _ensure_claude_workspace_trusted(project_dir: str) -> tuple[bool, str]:
+    """仅合并写入当前项目的 Claude workspace trust 状态。
+
+    返回值的第一个元素表示是否已确认/写入信任状态；失败时调用方应保留
+    Claude 原生的手动信任流程，而不能覆盖无法解析或正在变更的用户配置。
+    """
+    if not os.path.isdir(project_dir):
+        return False, "项目目录不存在，跳过预信任。"
+
+    state_file = _claude_user_state_file()
+    try:
+        original_fingerprint = _file_fingerprint(state_file)
+        if original_fingerprint is None:
+            state: dict[str, object] = {}
+        else:
+            state = json.loads(state_file.read_text(encoding="utf-8"))
+            if not isinstance(state, dict):
+                return False, "Claude 用户状态不是 JSON 对象，跳过预信任。"
+
+        projects = state.get("projects")
+        if projects is None:
+            projects = {}
+            state["projects"] = projects
+        if not isinstance(projects, dict):
+            return False, "Claude 用户状态中的 projects 字段格式无效，跳过预信任。"
+
+        project_key = next(
+            (str(key) for key in projects if _same_workspace_path(str(key), project_dir)),
+            project_dir,
+        )
+        project_state = projects.get(project_key)
+        if project_state is None:
+            project_state = {}
+            projects[project_key] = project_state
+        if not isinstance(project_state, dict):
+            return False, "Claude 用户状态中的项目记录格式无效，跳过预信任。"
+        if project_state.get("hasTrustDialogAccepted") is True:
+            return True, "项目已被 Claude 标记为受信任，跳过预信任写入。"
+
+        project_state["hasTrustDialogAccepted"] = True
+        serialized = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = state_file.with_name(f".{state_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
+        try:
+            temp_file.write_text(serialized, encoding="utf-8")
+            if _file_fingerprint(state_file) != original_fingerprint:
+                return False, "Claude 用户状态在写入期间发生变化，跳过预信任。"
+            if original_fingerprint is not None:
+                backup_file = state_file.with_name(f"{state_file.name}.agent-runtime.bak")
+                shutil.copy2(state_file, backup_file)
+                if _file_fingerprint(state_file) != original_fingerprint:
+                    return False, "Claude 用户状态在备份期间发生变化，跳过预信任。"
+            os.replace(temp_file, state_file)
+        finally:
+            try:
+                temp_file.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return True, "已为当前项目写入 Claude workspace 信任状态。"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"无法更新 Claude workspace 信任状态：{exc!s}"
+
+
+def _pretrust_visible_workspace(args: argparse.Namespace, project_dir: str) -> None:
+    if args.no_pretrust_workspace:
+        print("[delegate] 已禁用本次 workspace 预信任，保留 Claude 原生确认。", flush=True)
+        return
+    trusted, message = _ensure_claude_workspace_trusted(project_dir)
+    prefix = "[delegate] workspace trust: "
+    if trusted:
+        print(prefix + message, flush=True)
+    else:
+        print(prefix + message + " 将保留 Claude 原生确认。", flush=True)
 
 
 def _visible_registry_file(project_dir: str) -> Path:
@@ -373,7 +473,8 @@ def _sidecar_completion_ready(status: dict[str, object]) -> bool:
 
 
 def _review_completion_ready(status: dict[str, object]) -> bool:
-    return _sidecar_completion_ready(status) and str(status.get("state", "")) == _VISIBLE_REVIEW_READY_STATE
+    sidecar = _read_valid_active_turn_sidecar(status)
+    return bool(sidecar and sidecar.get("phase") == SIDECAR_PHASE_COMPLETED)
 
 
 def _visible_status_state(status: dict[str, object]) -> str:
@@ -869,7 +970,7 @@ def _wait_for_worker_result(result_file: str, status_file: str) -> int:
             state = str(status.get("state", ""))
             task_id = str(status.get("active_task_id") or status.get("task_id", ""))
             task_path = str(status.get("active_task_path") or status.get("task_path", ""))
-            if _sidecar_completion_ready(status):
+            if _review_completion_ready(status):
                 summary, extra = _build_visible_handoff_summary(status, state="WaitingReview")
                 _print_result_block(
                     exit_code=0,
@@ -962,7 +1063,7 @@ def _wait_for_visible_session_ready(result_file: str, status_file: str) -> int:
         task_id = str(status.get("active_task_id") or status.get("task_id", ""))
         task_path = str(status.get("active_task_path") or status.get("task_path", ""))
 
-        if _sidecar_completion_ready(status):
+        if _review_completion_ready(status):
             summary, extra = _build_visible_handoff_summary(status, state="WaitingReview")
             _print_result_block(
                 exit_code=0,
@@ -1408,6 +1509,7 @@ def launch_visible_mode(args: argparse.Namespace) -> int:
     if args.no_new_tab:
         from visible_worker import main as visible_main
 
+        _pretrust_visible_workspace(args, project_resolved)
         exit_code = visible_main(worker_argv[2:])
         if exit_code != 0:
             _remove_visible_session(project_resolved, session_id)
@@ -1418,6 +1520,7 @@ def launch_visible_mode(args: argparse.Namespace) -> int:
         print("[delegate] 未找到 wt.exe，无法启动 visible mode。请改用 --no-new-tab。", file=sys.stderr)
         return 2
 
+    _pretrust_visible_workspace(args, project_resolved)
     cmd_line = "& " + subprocess.list2cmdline(worker_argv)
     encoded = base64.b64encode(cmd_line.encode("utf-16-le")).decode("ascii")
     title = f"Claude Visible [{session_id}]: {Path(project_resolved).name}"

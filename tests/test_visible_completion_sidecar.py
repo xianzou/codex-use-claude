@@ -151,7 +151,7 @@ class VisibleCompletionSidecarTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertFalse(Path(result_file).exists())
 
-    def test_wait_for_worker_result_accepts_candidate_sidecar_with_iso_written_at(self) -> None:
+    def test_review_completion_requires_promoted_sidecar(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logger = Logger()
             result_file = str(Path(tmp) / "result.json")
@@ -190,10 +190,28 @@ class VisibleCompletionSidecarTests(unittest.TestCase):
                 },
             )
 
-            with patch("delegate._pid_is_alive", return_value=True):
-                exit_code = delegate._wait_for_worker_result(result_file, status_file)
+            status = logger.read_result(status_file)
+            self.assertIsNotNone(status)
+            self.assertFalse(delegate._review_completion_ready(status))
 
-            self.assertEqual(exit_code, 0)
+            turn_status.write_text(
+                json.dumps(
+                    {
+                        "run_id": "run-120",
+                        "phase": "completed_waiting_review",
+                        "task_id": "120",
+                        "turn_index": 1,
+                        "waiting_for": "review",
+                        "summary": "真实完成后已提升为等待验收",
+                        "artifacts": ["delegate.py"],
+                        "written_at": "2026-07-10T15:44:26.991+08:00",
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+
+            self.assertTrue(delegate._review_completion_ready(status))
 
     def test_manual_confirm_marks_current_visible_turn_complete(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -106,9 +106,10 @@ Before using this runtime, keep these rules straight:
 
 1. The bundled `runtime/delegate.py --mode visible` is for startup handoff, not final completion.
 2. The bundled `runtime/delegate.py --wait-visible-session` is the long-task waiting entrypoint.
-3. `review` completion must be based on:
-   - `status_file.state == WaitingNextInstruction`
-   - and valid turn sidecar evidence
+3. `review` completion must be based on a valid current-turn sidecar whose
+   `phase == completed_waiting_review`. The worker promotes a candidate only
+   after it has observed Claude waiting for the next instruction; later tail
+   refreshes must not invalidate that completed turn.
 4. `approval` and `input` are intermediate states, not final completion.
 
 ## Recommended Workflow
@@ -121,10 +122,39 @@ Before using this runtime, keep these rules straight:
    - `session_id`
    - `run_id`
    - task file path if shown
-4. If the task is expected to run longer, immediately switch to `wait visible`.
+4. For a long-running task, estimate the full path to an auditable result: initial code reading and dependency discovery, implementation, validation, and normal tool delays. Use that estimate (or the duration the user specifies) to set a finite wait window with deliberate slack, tell the user that window, and start one `wait visible` with `--wait-timeout`. Unless the user specifies otherwise, use at least 1.5 times the full-path estimate and round up. This is a waiting budget, not a promise that Claude will finish at that time.
 5. If the visible session stops for approval or user input, tell the user exactly which session is waiting.
-6. When `wait visible` returns at `review`, summarize the result and continue acceptance in the main session.
-7. If acceptance fails, use `followup visible` against the same `session_id`.
+6. If `wait visible` reaches its timeout while the session is still running, stop waiting. Do not start another wait loop and do not try to ask Claude for a progress update: this runtime cannot inject a question into a running Claude turn. Tell the user that the visible session continues and to notify Codex after the local completion notification appears.
+7. When `wait visible` returns at `review`, summarize the result and continue acceptance in the main session.
+8. If acceptance fails, use `followup visible` against the same `session_id`.
+
+## Timeout Policy
+
+Use a finite `--wait-timeout` for long-running visible sessions. Base the
+timebox on the full path to an auditable result: initial code reading and
+dependency discovery, implementation, validation, and normal tool delays. Add
+slack rather than setting it equal to the estimate (at least 1.5 times the
+full-path estimate unless the user says otherwise), state it before waiting,
+and treat timeout as "still running", not as a request for another status check
+or a failure. A session that reaches `review` before the timebox ends returns
+early.
+
+- Do not repeatedly poll after timeout.
+- Do not send a followup asking for progress; followups are only injected after
+  Claude is ready for its next instruction.
+- Keep the visible Claude session running. It will show the local completion
+  notification when it reaches a handoff state.
+- Resume only when the user asks to check or accept the completed session, using
+  the original `session_id` / `run_id`.
+
+Use this user-facing handoff after timeout:
+
+```text
+Claude has not reached review within the <timebox> wait window, but the visible
+session is still running. I have stopped waiting and will not query it further.
+When the local completion notification appears, tell me to check or accept
+<session_id>.
+```
 
 ## Execute-First Rule
 

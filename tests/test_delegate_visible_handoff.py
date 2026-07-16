@@ -16,6 +16,99 @@ from task_manager import TaskManager
 
 
 class DelegateVisibleHandoffTests(unittest.TestCase):
+    def test_ensure_claude_workspace_trusted_creates_missing_project_record(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            state_file.write_text(json.dumps({"projects": {}}), encoding="utf-8")
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, _ = delegate._ensure_claude_workspace_trusted(str(project))
+
+            self.assertTrue(trusted)
+            updated = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertTrue(updated["projects"][str(project)]["hasTrustDialogAccepted"])
+
+    def test_ensure_claude_workspace_trusted_preserves_existing_project_state(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "projects": {
+                            str(project): {
+                                "allowedTools": ["Bash(git status)"],
+                                "hasTrustDialogAccepted": False,
+                            }
+                        },
+                        "theme": "dark",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, _ = delegate._ensure_claude_workspace_trusted(str(project))
+
+            self.assertTrue(trusted)
+            updated = json.loads(state_file.read_text(encoding="utf-8"))
+            self.assertEqual(updated["theme"], "dark")
+            self.assertEqual(updated["projects"][str(project)]["allowedTools"], ["Bash(git status)"])
+            self.assertTrue(updated["projects"][str(project)]["hasTrustDialogAccepted"])
+            self.assertTrue((root / ".claude.json.agent-runtime.bak").is_file())
+
+    def test_ensure_claude_workspace_trusted_skips_existing_trusted_project(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            original = json.dumps(
+                {"projects": {str(project): {"hasTrustDialogAccepted": True}}},
+                separators=(",", ":"),
+            )
+            state_file.write_text(original, encoding="utf-8")
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, message = delegate._ensure_claude_workspace_trusted(str(project))
+
+            self.assertTrue(trusted)
+            self.assertIn("已被 Claude 标记为受信任", message)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), original)
+            self.assertFalse((root / ".claude.json.agent-runtime.bak").exists())
+
+    def test_ensure_claude_workspace_trusted_keeps_invalid_state_file_unchanged(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            original = "{not valid json"
+            state_file.write_text(original, encoding="utf-8")
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, message = delegate._ensure_claude_workspace_trusted(str(project))
+
+            self.assertFalse(trusted)
+            self.assertIn("无法更新", message)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), original)
+
+    def test_no_pretrust_workspace_flag_defaults_off_and_can_be_enabled(self) -> None:
+        self.assertFalse(delegate.build_parser().parse_args([]).no_pretrust_workspace)
+        self.assertTrue(delegate.build_parser().parse_args(["--no-pretrust-workspace"]).no_pretrust_workspace)
+
+    def test_pretrust_visible_workspace_respects_single_run_opt_out(self) -> None:
+        args = delegate.build_parser().parse_args(["--no-pretrust-workspace"])
+        with patch("delegate._ensure_claude_workspace_trusted") as ensure_trusted:
+            delegate._pretrust_visible_workspace(args, "E:/demo/project")
+
+        ensure_trusted.assert_not_called()
+
     def test_visible_registry_file_is_isolated_by_project_dir(self) -> None:
         lock_a = delegate._visible_registry_file("E:/demo/project-a")
         lock_b = delegate._visible_registry_file("E:/demo/project-b")
@@ -422,7 +515,7 @@ delegate._upsert_visible_session(
                 "Claude 正在等待你批准创建 visible-phase-c-handoff.txt。",
             )
 
-    def test_wait_for_visible_session_returns_review_when_sidecar_is_ready(self) -> None:
+    def test_wait_for_visible_session_returns_review_after_state_reverts_to_running(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             logger = Logger()
             status_file = str(Path(tmp) / "status.json")
@@ -455,14 +548,14 @@ delegate._upsert_visible_session(
                     "active_task_path": "E:/demo/.agent/tasks/task-130.md",
                     "active_turn_index": 1,
                     "active_turn_status_file": str(turn_status),
-                    "state": "WaitingNextInstruction",
-                    "phase": "WaitingNextInstruction",
+                    "state": "Running",
+                    "phase": "Running",
                     "heartbeat_at": time.time(),
                 },
             )
             session = {
                 "session_id": "visible-01",
-                "state": "WaitingNextInstruction",
+                "state": "Running",
                 "task_id": "130",
                 "task_path": "E:/demo/.agent/tasks/task-130.md",
                 "status_file": status_file,

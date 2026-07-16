@@ -123,7 +123,23 @@ python runtime/delegate.py --task "在项目根目录创建 hello.py，打印 He
 会自动生成 `.agent/tasks/task-NNN.md`。
 
 > `--project` 必须指向**已存在**的目录，否则会在开新标签页时报 `0x8007010b 目录名无效`。
-> 指向非本仓库的目录时，还需先解决 Claude 的 workspace trust（见下文「用到其它项目时」）。
+
+#### 工作区预信任
+
+visible mode 新建会话时，runtime 会在启动 Claude 前检查该项目的 workspace trust：
+
+1. 已存在 `hasTrustDialogAccepted: true`：不写配置，直接启动。
+2. 首次使用或尚未信任：只合并写入该字段为 `true`，跳过 Claude 的首次“信任文件夹”界面。
+3. 配置无法解析、被并发修改或无法写入：不覆盖原配置，继续启动 Claude 并保留其原生信任确认。
+4. 复用已有 visible 会话发送 followup 时不处理 workspace trust。
+
+默认状态文件为 `%USERPROFILE%\.claude.json`；设置了 `CLAUDE_CONFIG_DIR` 时使用该目录中的 `.claude.json`。更新已有状态文件前会生成同目录的 `.claude.json.agent-runtime.bak`，并以临时文件替换方式写入。
+
+如果本次需要保留 Claude 原生信任确认，传入：
+
+```powershell
+python runtime/delegate.py --task "任务描述" --project . --mode visible --no-pretrust-workspace
+```
 
 ### 方式三：wait-visible-session（长期盯结果）
 
@@ -134,12 +150,9 @@ python runtime/delegate.py --project . --wait-visible-session --session-id visib
 默认语义：
 
 1. `--wait-until review`
-2. 以 `status_file.state` 为主状态源
-3. 以 `turn sidecar` 为完成证据
-4. 只有当：
-   - `status.state == WaitingNextInstruction`
-   - 且对应 sidecar 通过校验
-   才视为真正完成并返回
+2. 以当前 turn 的 `turn sidecar` 为完成证据
+3. 只有当 sidecar 已由 worker 提升为 `completed_waiting_review`，才视为真正完成并返回
+4. 终端尾屏后来刷新为 `Running` 不会撤销已确认完成的 turn；显式 followup 会创建下一轮，再等待其自己的 sidecar
 
 也支持：
 
