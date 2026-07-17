@@ -68,6 +68,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--pwsh", default="pwsh", help="PowerShell 7 可执行文件（默认 pwsh）")
     p.add_argument("--claude", default="claude", help="Claude Code 命令（默认 claude，可带参数）")
+    p.add_argument(
+        "--claude-effort",
+        choices=("low", "medium", "high", "xhigh", "max"),
+        default=None,
+        help="覆盖新 visible 会话的 Claude 推理等级；默认按任务内容选择 low/medium/high/xhigh",
+    )
     p.add_argument("--ready-timeout", type=float, default=60.0, help="等待 Claude 就绪的超时秒数")
     p.add_argument("--completion-idle", type=float, default=12.0, help="判定完成的输出静默秒数")
     p.add_argument(
@@ -90,11 +96,6 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--no-auto-exit", action="store_true", help="不自动退出 Claude，保持会话直到手动退出")
     p.add_argument("--no-new-tab", action="store_true", help="不新开 Windows Terminal 标签页，直接在当前终端运行")
-    p.add_argument(
-        "--no-pretrust-workspace",
-        action="store_true",
-        help="visible mode 新建会话时不预先标记 --project 为已信任",
-    )
     p.add_argument("--child", action="store_true", help="（内部）表示已是新标签页中的子进程")
     p.add_argument("--result-file", default=None, help="（内部）子进程把结果写入该文件，供父进程读取")
     p.add_argument("--status-file", default=None, help="（内部）子进程心跳/状态文件，供父进程感知异常关闭")
@@ -144,6 +145,7 @@ _HEARTBEAT_INTERVAL = 3.0
 _HEARTBEAT_STALE_TIMEOUT = 15.0
 _CHILD_STARTUP_GRACE = 20.0
 _VISIBLE_REUSE_BLOCKING_STATES = {
+    "WaitingWorkspaceTrust",
     "WaitingUserApproval",
     "WaitingLogin",
     "WaitingStartupConfirm",
@@ -168,6 +170,14 @@ def _claude_user_state_file() -> Path:
     return Path.home() / ".claude.json"
 
 
+def _claude_settings_file() -> Path:
+    """返回 Claude Code 官方用户级 settings.json 的位置。"""
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if config_dir:
+        return Path(config_dir).expanduser() / "settings.json"
+    return Path.home() / ".claude" / "settings.json"
+
+
 def _same_workspace_path(left: str, right: str) -> bool:
     return os.path.normcase(os.path.normpath(left)) == os.path.normcase(os.path.normpath(right))
 
@@ -180,79 +190,127 @@ def _file_fingerprint(path: Path) -> tuple[int, int] | None:
     return stat.st_mtime_ns, stat.st_size
 
 
-def _ensure_claude_workspace_trusted(project_dir: str) -> tuple[bool, str]:
-    """仅合并写入当前项目的 Claude workspace trust 状态。
-
-    返回值的第一个元素表示是否已确认/写入信任状态；失败时调用方应保留
-    Claude 原生的手动信任流程，而不能覆盖无法解析或正在变更的用户配置。
-    """
+def _workspace_is_trusted(project_dir: str) -> tuple[bool, str]:
+    """只读判断 Claude 是否已接受当前项目的工作区信任确认。"""
     if not os.path.isdir(project_dir):
-        return False, "项目目录不存在，跳过预信任。"
+        return False, "项目目录不存在，按未信任处理。"
 
     state_file = _claude_user_state_file()
     try:
-        original_fingerprint = _file_fingerprint(state_file)
-        if original_fingerprint is None:
-            state: dict[str, object] = {}
-        else:
-            state = json.loads(state_file.read_text(encoding="utf-8"))
-            if not isinstance(state, dict):
-                return False, "Claude 用户状态不是 JSON 对象，跳过预信任。"
-
+        state = json.loads(state_file.read_text(encoding="utf-8"))
+        if not isinstance(state, dict):
+            return False, "Claude 用户状态不是 JSON 对象，按未信任处理。"
         projects = state.get("projects")
-        if projects is None:
-            projects = {}
-            state["projects"] = projects
         if not isinstance(projects, dict):
-            return False, "Claude 用户状态中的 projects 字段格式无效，跳过预信任。"
-
-        project_key = next(
-            (str(key) for key in projects if _same_workspace_path(str(key), project_dir)),
-            project_dir,
+            return False, "Claude 用户状态中没有有效的 projects 记录，按未信任处理。"
+        project_state = next(
+            (value for key, value in projects.items() if _same_workspace_path(str(key), project_dir)),
+            None,
         )
-        project_state = projects.get(project_key)
-        if project_state is None:
-            project_state = {}
-            projects[project_key] = project_state
         if not isinstance(project_state, dict):
-            return False, "Claude 用户状态中的项目记录格式无效，跳过预信任。"
+            return False, "Claude 用户状态中没有当前项目记录，按未信任处理。"
         if project_state.get("hasTrustDialogAccepted") is True:
-            return True, "项目已被 Claude 标记为受信任，跳过预信任写入。"
+            return True, "当前项目已被 Claude 标记为受信任。"
+        return False, "当前项目尚未通过 Claude 工作区信任确认。"
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        return False, f"无法读取 Claude workspace 信任状态，按未信任处理：{exc!s}"
 
-        project_state["hasTrustDialogAccepted"] = True
-        serialized = json.dumps(state, ensure_ascii=False, indent=2) + "\n"
-        state_file.parent.mkdir(parents=True, exist_ok=True)
-        temp_file = state_file.with_name(f".{state_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
+
+_CLAUDE_AUTO_ASK_RULES = (
+    "Bash(rm *)",
+    "Bash(rmdir *)",
+    "Bash(del *)",
+    "Bash(erase *)",
+    "Bash(rd *)",
+    "Bash(Remove-Item *)",
+    "Bash(git add *)",
+    "Bash(git commit *)",
+    "Bash(git push *)",
+    "Bash(git pull *)",
+    "Bash(git reset *)",
+    "Bash(git clean *)",
+    "Bash(git restore *)",
+    "Bash(git rebase *)",
+    "Bash(git merge *)",
+    "Bash(git cherry-pick *)",
+    "Bash(git revert *)",
+    "Bash(git checkout *)",
+    "Bash(git switch *)",
+    "Bash(git stash *)",
+)
+
+
+def _configure_claude_auto_permissions() -> tuple[bool, str]:
+    """合并用户级 Claude Auto 权限配置，不触碰 .claude.json。"""
+    settings_file = _claude_settings_file()
+    try:
+        original_fingerprint = _file_fingerprint(settings_file)
+        if original_fingerprint is None:
+            settings: dict[str, object] = {}
+        else:
+            settings = json.loads(settings_file.read_text(encoding="utf-8"))
+            if not isinstance(settings, dict):
+                return False, "Claude settings.json 不是 JSON 对象，未修改。"
+        permissions = settings.get("permissions")
+        if permissions is None:
+            permissions = {}
+            settings["permissions"] = permissions
+        if not isinstance(permissions, dict):
+            return False, "Claude settings.json 的 permissions 字段格式无效，未修改。"
+        existing_ask = permissions.get("ask", [])
+        if not isinstance(existing_ask, list) or not all(isinstance(item, str) for item in existing_ask):
+            return False, "Claude settings.json 的 permissions.ask 字段格式无效，未修改。"
+        merged_ask = list(dict.fromkeys([*existing_ask, *_CLAUDE_AUTO_ASK_RULES]))
+        permissions["defaultMode"] = "auto"
+        permissions["ask"] = merged_ask
+        auto_mode = settings.get("autoMode")
+        if auto_mode is None:
+            auto_mode = {}
+            settings["autoMode"] = auto_mode
+        if not isinstance(auto_mode, dict):
+            return False, "Claude settings.json 的 autoMode 字段格式无效，未修改。"
+        auto_mode["classifyAllShell"] = True
+        serialized = json.dumps(settings, ensure_ascii=False, indent=2) + "\n"
+        if original_fingerprint is not None and settings_file.read_text(encoding="utf-8") == serialized:
+            return True, "Claude Auto 权限配置已符合默认策略。"
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        temp_file = settings_file.with_name(f".{settings_file.name}.{os.getpid()}.{time.time_ns()}.tmp")
         try:
             temp_file.write_text(serialized, encoding="utf-8")
-            if _file_fingerprint(state_file) != original_fingerprint:
-                return False, "Claude 用户状态在写入期间发生变化，跳过预信任。"
+            if _file_fingerprint(settings_file) != original_fingerprint:
+                return False, "Claude settings.json 在更新期间发生变化，未修改。"
             if original_fingerprint is not None:
-                backup_file = state_file.with_name(f"{state_file.name}.agent-runtime.bak")
-                shutil.copy2(state_file, backup_file)
-                if _file_fingerprint(state_file) != original_fingerprint:
-                    return False, "Claude 用户状态在备份期间发生变化，跳过预信任。"
-            os.replace(temp_file, state_file)
+                shutil.copy2(settings_file, settings_file.with_name(f"{settings_file.name}.agent-runtime.bak"))
+            os.replace(temp_file, settings_file)
         finally:
-            try:
-                temp_file.unlink(missing_ok=True)
-            except OSError:
-                pass
-        return True, "已为当前项目写入 Claude workspace 信任状态。"
+            temp_file.unlink(missing_ok=True)
+        return True, "已合并 Claude Auto 权限配置（常规操作自动，删除和 Git 变更仍需确认）。"
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        return False, f"无法更新 Claude workspace 信任状态：{exc!s}"
+        return False, f"无法更新 Claude Auto 权限配置：{exc!s}"
 
 
-def _pretrust_visible_workspace(args: argparse.Namespace, project_dir: str) -> None:
-    if args.no_pretrust_workspace:
-        print("[delegate] 已禁用本次 workspace 预信任，保留 Claude 原生确认。", flush=True)
-        return
-    trusted, message = _ensure_claude_workspace_trusted(project_dir)
-    prefix = "[delegate] workspace trust: "
-    if trusted:
-        print(prefix + message, flush=True)
-    else:
-        print(prefix + message + " 将保留 Claude 原生确认。", flush=True)
+def _select_claude_effort(task_text: str, explicit_effort: str | None = None) -> tuple[str, tuple[str, ...]]:
+    """基于任务文本做确定性 effort 分级；自动选择永不使用 max。"""
+    if explicit_effort:
+        return explicit_effort, ("命令行显式指定",)
+    text = str(task_text or "").lower()
+    xhigh_markers = ("架构", "迁移", "权限", "认证", "安全", "并发", "支付", "资金", "financial", "security", "auth", "migration", "concurrency", "architecture")
+    high_markers = ("排查", "调试", "根因", "性能", "跨模块", "多模块", "全量", "回归", "integration", "debug", "performance", "refactor", "multiple files", "cross-module")
+    low_markers = ("拼写", "文案", "注释", "格式", "readme", "markdown", "typo", "rename", "机械")
+    if any(marker in text for marker in xhigh_markers):
+        return "xhigh", ("涉及架构、安全、迁移或高风险领域",)
+    if any(marker in text for marker in high_markers):
+        return "high", ("涉及跨模块、排障、性能或全面验证",)
+    if any(marker in text for marker in low_markers):
+        return "low", ("属于文档、格式或明确机械修改",)
+    return "medium", ("常规实现任务",)
+
+
+def _claude_command_with_effort(command: str, effort: str) -> str:
+    """为 Claude 命令追加 effort；调用方命令已有 --effort 时不重复追加。"""
+    if re.search(r"(?:^|\s)--effort(?:\s|=)", command):
+        return command
+    return f"{command} --effort {effort}"
 
 
 def _visible_registry_file(project_dir: str) -> Path:
@@ -1488,6 +1546,17 @@ def launch_visible_mode(args: argparse.Namespace) -> int:
             print(f"[delegate] reason  : 请通过 --session-id 继续向既有会话 followup，或先关闭/完成一个旧会话。", flush=True)
         return 1
     completion_status_file = str(_turn_status_file(run_dir, 1))
+    workspace_trusted, trust_message = _workspace_is_trusted(project_resolved)
+    print(f"[delegate] workspace trust: {trust_message}", flush=True)
+    if os.path.isdir(project_resolved):
+        permissions_configured, permissions_message = _configure_claude_auto_permissions()
+        prefix = "[delegate] Claude permissions: "
+        print(prefix + permissions_message, flush=True)
+        if not permissions_configured:
+            print("[delegate] 将保留 Claude 当前权限策略；未覆盖已有 settings.json。", flush=True)
+    effort, effort_reasons = _select_claude_effort(task.content, args.claude_effort)
+    claude_command = _claude_command_with_effort(args.claude, effort)
+    print(f"[delegate] Claude effort: {effort}（{'；'.join(effort_reasons)}）", flush=True)
 
     worker_argv = [
         py, visible_worker_abs,
@@ -1498,18 +1567,19 @@ def launch_visible_mode(args: argparse.Namespace) -> int:
         "--run-dir", str(run_dir),
         "--turn-index", "1",
         "--completion-status-file", completion_status_file,
-        "--claude", args.claude,
+        "--claude", claude_command,
         "--startup-delay", str(args.visible_startup_delay),
         "--detect-window", str(args.visible_detect_window),
         "--result-file", result_file,
         "--status-file", status_file,
         "--command-file", command_file,
     ]
+    if not workspace_trusted:
+        worker_argv.append("--wait-for-workspace-trust")
 
     if args.no_new_tab:
         from visible_worker import main as visible_main
 
-        _pretrust_visible_workspace(args, project_resolved)
         exit_code = visible_main(worker_argv[2:])
         if exit_code != 0:
             _remove_visible_session(project_resolved, session_id)
@@ -1520,7 +1590,6 @@ def launch_visible_mode(args: argparse.Namespace) -> int:
         print("[delegate] 未找到 wt.exe，无法启动 visible mode。请改用 --no-new-tab。", file=sys.stderr)
         return 2
 
-    _pretrust_visible_workspace(args, project_resolved)
     cmd_line = "& " + subprocess.list2cmdline(worker_argv)
     encoded = base64.b64encode(cmd_line.encode("utf-16-le")).decode("ascii")
     title = f"Claude Visible [{session_id}]: {Path(project_resolved).name}"

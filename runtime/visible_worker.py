@@ -143,12 +143,14 @@ _STATE_WAITING_USER_INPUT = "WaitingUserInput"
 _STATE_WAITING_APPROVAL = "WaitingUserApproval"
 _STATE_WAITING_LOGIN = "WaitingLogin"
 _STATE_WAITING_STARTUP = "WaitingStartupConfirm"
+_STATE_WAITING_WORKSPACE_TRUST = "WaitingWorkspaceTrust"
 _NOTIFY_TITLES = {
     _STATE_WAITING_NEXT_INSTRUCTION: "Claude 已完成，等待验收",
     _STATE_WAITING_USER_INPUT: "Claude 等待回复",
     _STATE_WAITING_APPROVAL: "Claude 等待批准",
     _STATE_WAITING_LOGIN: "Claude 等待登录",
     _STATE_WAITING_STARTUP: "Claude 等待启动确认",
+    _STATE_WAITING_WORKSPACE_TRUST: "Claude 等待工作区信任",
 }
 _WARNING_TITLES = {
     "RunningStalled": "Claude 可能已停滞",
@@ -253,6 +255,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--claude", default="claude", help="Claude Code 命令（默认 claude）")
     p.add_argument("--startup-delay", type=float, default=8.0, help="等待 Claude 输入框稳定的秒数")
     p.add_argument("--detect-window", type=float, default=20.0, help="启动后保留状态检测的秒数")
+    p.add_argument(
+        "--wait-for-workspace-trust",
+        action="store_true",
+        help="（内部）新项目等待用户完成 Claude 工作区信任后再注入首轮任务",
+    )
     p.add_argument("--result-file", required=True, help="结果文件路径")
     p.add_argument("--status-file", required=True, help="状态文件路径")
     p.add_argument("--command-file", required=True, help="返修阶段复用同一 visible 会话的命令文件路径")
@@ -304,10 +311,13 @@ def _classify_console_state(
     *,
     injected_at: float | None,
     now: float,
+    detect_workspace_trust: bool = True,
 ) -> str | None:
     tail = _normalize_console_text(text)
     if not tail:
         return None
+    if detect_workspace_trust and _looks_like_workspace_trust(tail):
+        return _STATE_WAITING_WORKSPACE_TRUST
     if _looks_like_waiting_for_approval(tail):
         return _STATE_WAITING_APPROVAL
     if any(pattern in tail for pattern in _LOGIN_PATTERNS):
@@ -322,6 +332,19 @@ def _classify_console_state(
         if has_startup and not has_work:
             return _STATE_WAITING_STARTUP
     return None
+
+
+def _looks_like_workspace_trust(text: str) -> bool:
+    """严格识别 Claude 首次打开目录时的信任工作区界面。"""
+    tail = _normalize_console_text(text)
+    if not tail:
+        return False
+    return bool(
+        "accessing workspace:" in tail
+        and "quick safety check:" in tail
+        and "yes, i trust this folder" in tail
+        and ("no, exit" in tail or "enter to confirm" in tail)
+    )
 
 
 def _looks_like_waiting_for_approval(text: str) -> bool:
@@ -415,6 +438,30 @@ def _looks_like_waiting_for_user_input(text: str) -> bool:
 
 def _can_inject_reuse_prompt(text: str) -> bool:
     return _looks_like_waiting_for_next_instruction(text)
+
+
+def _looks_like_initial_prompt_ready(text: str) -> bool:
+    """判断首次信任完成后是否出现可安全输入任务的 Claude 输入框。"""
+    tail = _normalize_console_text(text)
+    if not tail or _looks_like_workspace_trust(tail):
+        return False
+    focus_lines = [line.strip() for line in tail.splitlines() if line.strip()]
+    focus_tail = "\n".join(focus_lines[-14:])
+    has_input_prompt = any(pattern in focus_tail for pattern in _INPUT_PROMPT_PATTERNS)
+    has_prompt_cursor = any(
+        line == marker or line.startswith(marker + " ") or line.startswith(marker + "\t")
+        for line in focus_lines[-5:]
+        for marker in _PROMPT_CURSOR_MARKERS
+    )
+    has_blocker = (
+        _looks_like_waiting_for_approval(focus_tail)
+        or any(pattern in focus_tail for pattern in _LOGIN_PATTERNS)
+        or any(pattern in focus_tail for pattern in _STARTUP_PATTERNS)
+        or any(pattern in focus_tail for pattern in _INTERACTIVE_MENU_PATTERNS)
+        or any(pattern in focus_tail for pattern in _LIVE_ACTIVITY_PATTERNS)
+        or any(pattern in focus_tail for pattern in _PROMPT_ECHO_PATTERNS)
+    )
+    return bool(has_input_prompt and has_prompt_cursor and not has_blocker)
 
 
 def _make_key_record(char: str, *, key_down: bool, vk_code: int = 0) -> _InputRecord:
@@ -637,6 +684,8 @@ def _build_notice(state: str, project_dir: str, *, warning: bool) -> tuple[str, 
         return title, f"{project_name} 中的 Claude 正在等待你回复，请切回终端继续对话。"
     if state == _STATE_WAITING_APPROVAL:
         return title, f"{project_name} 中的 Claude 正在等待批准，请切回终端选择 1/2/3 等选项继续。"
+    if state == _STATE_WAITING_WORKSPACE_TRUST:
+        return title, f"{project_name} 是首次工作区，请先在 Claude 中选择“信任此文件夹”；输入框出现后任务会自动注入一次。"
     return title, f"{project_name} 中的 Claude 状态变为 {state}，请切换到终端窗口查看。"
 
 
@@ -836,6 +885,7 @@ def _state_watch_loop(
     context: dict[str, float | str | None],
     project_dir: str,
     detect_window: float,
+    watch_workspace_trust: bool = False,
 ) -> None:
     watch_deadline = time.time() + max(0.0, detect_window)
     while not stop_evt.wait(_STATE_POLL_INTERVAL):
@@ -847,6 +897,7 @@ def _state_watch_loop(
                 tail,
                 injected_at=context.get("injected_at"),
                 now=now,
+                detect_workspace_trust=watch_workspace_trust,
             )
         except Exception:
             continue
@@ -919,6 +970,20 @@ def _inject_prompt(prompt: str, delay: float) -> None:
         _send_console_enter()
 
 
+def _wait_for_initial_prompt_ready(proc: subprocess.Popen, stop_evt: threading.Event) -> bool:
+    """等待新项目完成工作区信任并回到 Claude 正常输入框。"""
+    while proc.poll() is None and not stop_evt.is_set():
+        try:
+            snapshot = _read_console_tail_snapshot()
+            if _looks_like_initial_prompt_ready(str(snapshot.get("text", ""))):
+                return True
+        except Exception:
+            # Console 临时不可读时继续轮询，不能把异常误判为就绪。
+            pass
+        stop_evt.wait(_STATE_POLL_INTERVAL)
+    return False
+
+
 def run(args: argparse.Namespace) -> int:
     logger = Logger()
     task = TaskManager().load_task(args.task_file)
@@ -983,7 +1048,10 @@ def run(args: argparse.Namespace) -> int:
     print(f"[visible] task    : {task.task_path}", flush=True)
     print(f"[visible] claude  : {args.claude}", flush=True)
     print("=" * 60, flush=True)
-    print("[visible] Phase 2: 启动后会自动注入任务提示；若失败可手动兜底。", flush=True)
+    if args.wait_for_workspace_trust:
+        print("[visible] Phase 2: 新工作区会先等待你在 Claude 中完成信任；输入框出现后自动注入任务一次。", flush=True)
+    else:
+        print("[visible] Phase 2: 已信任工作区按启动延迟自动注入任务提示；若失败可手动兜底。", flush=True)
     print("", flush=True)
 
     try:
@@ -997,7 +1065,10 @@ def run(args: argparse.Namespace) -> int:
         _update_state(logger, args.status_file, meta, _STATE_RUNNING)
         threading.Thread(
             target=_state_watch_loop,
-            args=(logger, args.status_file, debug_file, stop_evt, meta, context, project_dir, args.detect_window),
+            args=(
+                logger, args.status_file, debug_file, stop_evt, meta, context, project_dir,
+                args.detect_window, args.wait_for_workspace_trust,
+            ),
             name="visible-state-watch",
             daemon=True,
         ).start()
@@ -1009,10 +1080,20 @@ def run(args: argparse.Namespace) -> int:
         ).start()
 
         try:
-            _update_state(logger, args.status_file, meta, "InjectingPrompt")
-            _inject_prompt(initial_prompt, args.startup_delay)
-            context["injected_at"] = time.time()
-            _update_state(logger, args.status_file, meta, _STATE_RUNNING)
+            if args.wait_for_workspace_trust:
+                print("[visible] 等待 Claude 工作区信任完成…", flush=True)
+                if not _wait_for_initial_prompt_ready(proc, stop_evt):
+                    print("[visible] Claude 在工作区信任完成前退出，未注入任务。", flush=True)
+                else:
+                    _update_state(logger, args.status_file, meta, "InjectingPrompt")
+                    _inject_prompt(initial_prompt, 0.0)
+                    context["injected_at"] = time.time()
+                    _update_state(logger, args.status_file, meta, _STATE_RUNNING)
+            else:
+                _update_state(logger, args.status_file, meta, "InjectingPrompt")
+                _inject_prompt(initial_prompt, args.startup_delay)
+                context["injected_at"] = time.time()
+                _update_state(logger, args.status_file, meta, _STATE_RUNNING)
         except Exception as inject_exc:
             _update_state(logger, args.status_file, meta, _STATE_RUNNING)
             print(f"[visible] 自动注入失败，请手动粘贴任务提示：{inject_exc!r}", flush=True)

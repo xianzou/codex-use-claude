@@ -127,6 +127,85 @@ class VisibleSessionReuseTests(unittest.TestCase):
         self.assertFalse(visible_worker._can_inject_reuse_prompt(busy_text))
         self.assertFalse(visible_worker._can_inject_reuse_prompt(approval_text))
 
+    def test_workspace_trust_screen_has_dedicated_state_and_notice(self) -> None:
+        trust_text = """
+        Accessing workspace:
+        E:\\demo\\project
+        Quick safety check: Is this a project you created or one you trust?
+        > 1. Yes, I trust this folder
+          2. No, exit
+        Enter to confirm
+        """
+
+        state = visible_worker._classify_console_state(
+            trust_text,
+            injected_at=None,
+            now=10.0,
+            detect_workspace_trust=True,
+        )
+        notice = visible_worker._build_state_notice(
+            visible_worker._STATE_WAITING_WORKSPACE_TRUST,
+            "E:/demo/project",
+        )
+
+        self.assertEqual(state, visible_worker._STATE_WAITING_WORKSPACE_TRUST)
+        self.assertIsNotNone(notice)
+        self.assertIn("先在 Claude 中选择", notice[1])
+        self.assertFalse(visible_worker._looks_like_initial_prompt_ready(trust_text))
+
+    def test_initial_prompt_ready_requires_normal_input_without_blockers(self) -> None:
+        ready_text = """
+        Claude Code
+        >
+        ? for shortcuts
+        manual mode on
+        """
+        approval_text = """
+        Bash command
+        This command requires approval
+        > 1. Yes
+          2. No
+        Esc to cancel · Tab to amend
+        ? for shortcuts
+        """
+        working_text = """
+        Thinking for 10s
+        Running 1 shell command
+        >
+        ? for shortcuts
+        """
+
+        self.assertTrue(visible_worker._looks_like_initial_prompt_ready(ready_text))
+        self.assertFalse(visible_worker._looks_like_initial_prompt_ready(approval_text))
+        self.assertFalse(visible_worker._looks_like_initial_prompt_ready(working_text))
+
+    def test_wait_for_initial_prompt_ready_waits_through_trust_screen(self) -> None:
+        trust_text = """
+        Accessing workspace:
+        Quick safety check: Is this a project you created or one you trust?
+        1. Yes, I trust this folder
+        2. No, exit
+        """
+        ready_text = """
+        Claude Code
+        >
+        ? for shortcuts
+        manual mode on
+        """
+        proc = Mock()
+        proc.poll.side_effect = [None, None]
+        stop_evt = Mock()
+        stop_evt.is_set.return_value = False
+        stop_evt.wait.return_value = False
+        with patch(
+            "visible_worker._read_console_tail_snapshot",
+            side_effect=[{"text": trust_text}, {"text": ready_text}],
+        ):
+            ready = visible_worker._wait_for_initial_prompt_ready(proc, stop_evt)
+
+        self.assertTrue(ready)
+        self.assertEqual(stop_evt.wait.call_count, 1)
+
     def test_completed_task_state_detects_waiting_for_next_instruction(self) -> None:
         completed_text = """
         Thought for 10s, read 1 file

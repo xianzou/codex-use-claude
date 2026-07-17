@@ -124,22 +124,24 @@ python runtime/delegate.py --task "在项目根目录创建 hello.py，打印 He
 
 > `--project` 必须指向**已存在**的目录，否则会在开新标签页时报 `0x8007010b 目录名无效`。
 
-#### 工作区预信任
+#### 工作区信任与首次注入
 
-visible mode 新建会话时，runtime 会在启动 Claude 前检查该项目的 workspace trust：
+visible mode 新建会话时，runtime **只读**检查 `%USERPROFILE%\.claude.json`（设置 `CLAUDE_CONFIG_DIR` 时读取其中的 `.claude.json`）：
 
-1. 已存在 `hasTrustDialogAccepted: true`：不写配置，直接启动。
-2. 首次使用或尚未信任：只合并写入该字段为 `true`，跳过 Claude 的首次“信任文件夹”界面。
-3. 配置无法解析、被并发修改或无法写入：不覆盖原配置，继续启动 Claude 并保留其原生信任确认。
-4. 复用已有 visible 会话发送 followup 时不处理 workspace trust。
+1. 已存在 `hasTrustDialogAccepted: true`：维持原行为，等待 `--visible-startup-delay`（默认 8 秒）后注入任务。
+2. 新项目、未信任项目或状态文件无法读取：不写入、不创建备份，也不修改 `.claude.json`；启动 Claude 后轮询当前终端。
+3. 轮询同时识别 `Accessing workspace`、`Quick safety check` 和 `Yes, I trust this folder` 时，状态显示为 `WaitingWorkspaceTrust` 并弹出“请先信任工作区”通知。
+4. 用户选择信任后，只有检测到正常 Claude 输入框才自动注入首轮任务一次；选择退出或 Claude 关闭则不会注入。
+5. 复用已有 visible 会话发送 followup 时不处理 workspace trust。
 
-默认状态文件为 `%USERPROFILE%\.claude.json`；设置了 `CLAUDE_CONFIG_DIR` 时使用该目录中的 `.claude.json`。更新已有状态文件前会生成同目录的 `.claude.json.agent-runtime.bak`，并以临时文件替换方式写入。
+#### 默认权限与 effort
 
-如果本次需要保留 Claude 原生信任确认，传入：
+新建 visible 会话会合并更新 Claude 官方用户级配置 `%USERPROFILE%\.claude\settings.json`（或 `CLAUDE_CONFIG_DIR\settings.json`），不会改写 `.claude.json`：
 
-```powershell
-python runtime/delegate.py --task "任务描述" --project . --mode visible --no-pretrust-workspace
-```
+1. `permissions.defaultMode` 设为 `auto`，常规读取、编辑、构建和测试尽量不打扰。
+2. 启用 `autoMode.classifyAllShell`；删除命令与会改变 Git 暂存区、工作区、历史或远端的常见 Git 命令仍放入 `permissions.ask`，会要求确认。
+3. 原有未知设置和既有 `permissions.ask` 项会保留；JSON 格式异常或并发变化时不覆盖文件。
+4. 新会话根据任务文本确定性选择 `low`、`medium`、`high` 或 `xhigh` effort（自动选择永不使用 `max`）。用 `--claude-effort low|medium|high|xhigh|max` 可显式覆盖；已有 visible 会话的 followup 不会改变 effort。
 
 ### 方式三：wait-visible-session（长期盯结果）
 
@@ -300,9 +302,10 @@ python runtime/delegate.py --help
 | `--claude` | `claude` | Claude Code 命令 |
 | `--ready-timeout` | `60` | 等待 Claude 就绪秒数 |
 | `--completion-idle` | `12` | 判定完成的输出静默秒数 |
-| `--visible-startup-delay` | `3.0` | visible mode 下等待 Claude 输入框稳定后再注入任务的秒数 |
+| `--visible-startup-delay` | `8.0` | 已信任项目下，visible mode 等待 Claude 输入框稳定后再注入任务的秒数 |
 | `--visible-detect-window` | `20.0` | visible mode 在启动关键阶段保留状态检测的秒数 |
 | `--visible-wait` | `startup` | visible new-tab 启动命令的等待策略：`startup` 或 `handoff` |
+| `--claude-effort` | 自动判定 | 新 visible 会话 Claude 推理等级：`low/medium/high/xhigh/max`；显式值优先 |
 | `--confirm-visible-complete` | off | 手动把当前 visible 会话标记为等待验收 |
 | `--list-visible-sessions` | off | 列出当前 `project` 下活动中的 visible 会话 |
 | `--wait-visible-session` | off | 阻塞等待指定 visible 会话达到目标状态 |

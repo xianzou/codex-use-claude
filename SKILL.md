@@ -112,6 +112,26 @@ Before using this runtime, keep these rules straight:
    refreshes must not invalidate that completed turn.
 4. `approval` and `input` are intermediate states, not final completion.
 
+## Visible Startup Policy
+
+For each **new** visible session, rely on the bundled runtime's defaults:
+
+1. Do not modify `.claude.json` to pre-trust a project.
+2. For an already trusted project, the runtime keeps the fixed 8-second startup injection delay.
+3. For a new or untrusted project, the runtime waits for the user to complete Claude's workspace-trust screen, then injects the initial task once a normal input box is detected.
+4. Do not add a manual startup delay or a second injection loop around the runtime.
+
+## Effort Policy
+
+For each **new** visible session, let the runtime choose a concrete Claude effort level from the task text. Do not use Claude effort `auto` and do not select `max` automatically.
+
+- Use `low` for documentation, spelling, formatting, or clearly mechanical changes.
+- Use `medium` for ordinary implementation work; this is the default.
+- Use `high` for cross-module work, diagnosis, performance work, or broad verification.
+- Use `xhigh` for architecture, migrations, authentication/permissions/security, financial logic, or concurrency.
+
+Pass `--claude-effort low|medium|high|xhigh|max` only when the user explicitly requires a level. The explicit value overrides the runtime's determination; `max` is therefore opt-in only. Do not change the effort of an existing visible session when sending a followup.
+
 ## Recommended Workflow
 
 1. Convert the user's request into a concrete task payload.

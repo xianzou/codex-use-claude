@@ -16,53 +16,7 @@ from task_manager import TaskManager
 
 
 class DelegateVisibleHandoffTests(unittest.TestCase):
-    def test_ensure_claude_workspace_trusted_creates_missing_project_record(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            project = root / "project"
-            project.mkdir()
-            state_file = root / ".claude.json"
-            state_file.write_text(json.dumps({"projects": {}}), encoding="utf-8")
-
-            with patch("delegate._claude_user_state_file", return_value=state_file):
-                trusted, _ = delegate._ensure_claude_workspace_trusted(str(project))
-
-            self.assertTrue(trusted)
-            updated = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertTrue(updated["projects"][str(project)]["hasTrustDialogAccepted"])
-
-    def test_ensure_claude_workspace_trusted_preserves_existing_project_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            project = root / "project"
-            project.mkdir()
-            state_file = root / ".claude.json"
-            state_file.write_text(
-                json.dumps(
-                    {
-                        "projects": {
-                            str(project): {
-                                "allowedTools": ["Bash(git status)"],
-                                "hasTrustDialogAccepted": False,
-                            }
-                        },
-                        "theme": "dark",
-                    }
-                ),
-                encoding="utf-8",
-            )
-
-            with patch("delegate._claude_user_state_file", return_value=state_file):
-                trusted, _ = delegate._ensure_claude_workspace_trusted(str(project))
-
-            self.assertTrue(trusted)
-            updated = json.loads(state_file.read_text(encoding="utf-8"))
-            self.assertEqual(updated["theme"], "dark")
-            self.assertEqual(updated["projects"][str(project)]["allowedTools"], ["Bash(git status)"])
-            self.assertTrue(updated["projects"][str(project)]["hasTrustDialogAccepted"])
-            self.assertTrue((root / ".claude.json.agent-runtime.bak").is_file())
-
-    def test_ensure_claude_workspace_trusted_skips_existing_trusted_project(self) -> None:
+    def test_workspace_is_trusted_reads_existing_project_without_writing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project = root / "project"
@@ -75,14 +29,45 @@ class DelegateVisibleHandoffTests(unittest.TestCase):
             state_file.write_text(original, encoding="utf-8")
 
             with patch("delegate._claude_user_state_file", return_value=state_file):
-                trusted, message = delegate._ensure_claude_workspace_trusted(str(project))
+                trusted, message = delegate._workspace_is_trusted(str(project))
 
             self.assertTrue(trusted)
             self.assertIn("已被 Claude 标记为受信任", message)
             self.assertEqual(state_file.read_text(encoding="utf-8"), original)
-            self.assertFalse((root / ".claude.json.agent-runtime.bak").exists())
 
-    def test_ensure_claude_workspace_trusted_keeps_invalid_state_file_unchanged(self) -> None:
+    def test_workspace_is_trusted_treats_untrusted_project_as_false_without_writing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            original = json.dumps({"projects": {str(project): {"hasTrustDialogAccepted": False}}})
+            state_file.write_text(original, encoding="utf-8")
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, message = delegate._workspace_is_trusted(str(project))
+
+            self.assertFalse(trusted)
+            self.assertIn("尚未通过", message)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), original)
+
+    def test_workspace_is_trusted_supports_equivalent_path_format(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / "project"
+            project.mkdir()
+            state_file = root / ".claude.json"
+            alternate = str(project).replace("\\", "/")
+            original = json.dumps({"projects": {alternate: {"hasTrustDialogAccepted": True}}})
+            state_file.write_text(original, encoding="utf-8")
+
+            with patch("delegate._claude_user_state_file", return_value=state_file):
+                trusted, _ = delegate._workspace_is_trusted(str(project))
+
+            self.assertTrue(trusted)
+            self.assertEqual(state_file.read_text(encoding="utf-8"), original)
+
+    def test_workspace_is_trusted_keeps_invalid_state_file_unchanged(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             project = root / "project"
@@ -92,22 +77,53 @@ class DelegateVisibleHandoffTests(unittest.TestCase):
             state_file.write_text(original, encoding="utf-8")
 
             with patch("delegate._claude_user_state_file", return_value=state_file):
-                trusted, message = delegate._ensure_claude_workspace_trusted(str(project))
+                trusted, message = delegate._workspace_is_trusted(str(project))
 
             self.assertFalse(trusted)
-            self.assertIn("无法更新", message)
+            self.assertIn("无法读取", message)
             self.assertEqual(state_file.read_text(encoding="utf-8"), original)
 
-    def test_no_pretrust_workspace_flag_defaults_off_and_can_be_enabled(self) -> None:
-        self.assertFalse(delegate.build_parser().parse_args([]).no_pretrust_workspace)
-        self.assertTrue(delegate.build_parser().parse_args(["--no-pretrust-workspace"]).no_pretrust_workspace)
+    def test_configure_claude_auto_permissions_merges_existing_settings(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            settings_file.write_text(
+                json.dumps({"theme": "dark", "permissions": {"ask": ["Bash(custom *)"]}}),
+                encoding="utf-8",
+            )
+            with patch("delegate._claude_settings_file", return_value=settings_file):
+                configured, _ = delegate._configure_claude_auto_permissions()
 
-    def test_pretrust_visible_workspace_respects_single_run_opt_out(self) -> None:
-        args = delegate.build_parser().parse_args(["--no-pretrust-workspace"])
-        with patch("delegate._ensure_claude_workspace_trusted") as ensure_trusted:
-            delegate._pretrust_visible_workspace(args, "E:/demo/project")
+            self.assertTrue(configured)
+            settings = json.loads(settings_file.read_text(encoding="utf-8"))
+            self.assertEqual(settings["theme"], "dark")
+            self.assertEqual(settings["permissions"]["defaultMode"], "auto")
+            self.assertIn("Bash(custom *)", settings["permissions"]["ask"])
+            self.assertIn("Bash(git push *)", settings["permissions"]["ask"])
+            self.assertTrue(settings["autoMode"]["classifyAllShell"])
 
-        ensure_trusted.assert_not_called()
+    def test_configure_claude_auto_permissions_does_not_overwrite_invalid_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            settings_file = Path(tmp) / "settings.json"
+            original = "{invalid json"
+            settings_file.write_text(original, encoding="utf-8")
+            with patch("delegate._claude_settings_file", return_value=settings_file):
+                configured, message = delegate._configure_claude_auto_permissions()
+
+            self.assertFalse(configured)
+            self.assertIn("无法更新", message)
+            self.assertEqual(settings_file.read_text(encoding="utf-8"), original)
+
+    def test_select_claude_effort_uses_deterministic_levels_and_explicit_override(self) -> None:
+        self.assertEqual(delegate._select_claude_effort("修复 README 拼写")[0], "low")
+        self.assertEqual(delegate._select_claude_effort("实现一个普通页面")[0], "medium")
+        self.assertEqual(delegate._select_claude_effort("跨模块排查性能回归并完成全量验证")[0], "high")
+        self.assertEqual(delegate._select_claude_effort("设计认证权限迁移方案")[0], "xhigh")
+        self.assertEqual(delegate._select_claude_effort("修复 README", "max")[0], "max")
+        self.assertEqual(delegate._claude_command_with_effort("claude", "medium"), "claude --effort medium")
+        self.assertEqual(
+            delegate._claude_command_with_effort("claude --effort high", "medium"),
+            "claude --effort high",
+        )
 
     def test_visible_registry_file_is_isolated_by_project_dir(self) -> None:
         lock_a = delegate._visible_registry_file("E:/demo/project-a")
@@ -889,6 +905,53 @@ delegate._upsert_visible_session(
         worker_args = visible_main.call_args.args[0]
         project_index = worker_args.index("--project") + 1
         self.assertEqual(worker_args[project_index], expected_project)
+
+    def test_new_untrusted_workspace_tells_worker_to_wait_for_trust(self) -> None:
+        args = delegate.build_parser().parse_args(
+            ["--task", "普通实现", "--project", "E:/demo/project-new", "--mode", "visible", "--no-new-tab"]
+        )
+        fake_task = Mock()
+        fake_task.task_path = Path("E:/demo/.agent/tasks/task-120.md")
+        fake_task.content = "普通实现"
+        with patch("delegate._read_visible_sessions", return_value=[]), \
+             patch("delegate.TaskManager.create_task", return_value=fake_task), \
+             patch("delegate._create_visible_ipc_files", return_value=("E:/tmp/result.json", "E:/tmp/status.json", "E:/tmp/command.json")), \
+             patch("delegate._create_visible_run_context", return_value=("run-120", Path("E:/demo/project-new/.agent/runs/run-120"))), \
+             patch("delegate._reserve_visible_session", return_value="visible-01"), \
+             patch("delegate._workspace_is_trusted", return_value=(False, "未信任")), \
+             patch("delegate._configure_claude_auto_permissions", return_value=(True, "configured")), \
+             patch("delegate.os.path.isdir", return_value=True), \
+             patch("visible_worker.main", return_value=0) as visible_main:
+            exit_code = delegate.launch_visible_mode(args)
+
+        self.assertEqual(exit_code, 0)
+        worker_args = visible_main.call_args.args[0]
+        self.assertIn("--wait-for-workspace-trust", worker_args)
+        self.assertEqual(worker_args[worker_args.index("--claude") + 1], "claude --effort medium")
+
+    def test_trusted_workspace_keeps_fixed_startup_injection_path(self) -> None:
+        args = delegate.build_parser().parse_args(
+            ["--task", "修复 README 拼写", "--project", "E:/demo/project-known", "--mode", "visible", "--no-new-tab"]
+        )
+        fake_task = Mock()
+        fake_task.task_path = Path("E:/demo/.agent/tasks/task-122.md")
+        fake_task.content = "修复 README 拼写"
+        with patch("delegate._read_visible_sessions", return_value=[]), \
+             patch("delegate.TaskManager.create_task", return_value=fake_task), \
+             patch("delegate._create_visible_ipc_files", return_value=("E:/tmp/result.json", "E:/tmp/status.json", "E:/tmp/command.json")), \
+             patch("delegate._create_visible_run_context", return_value=("run-122", Path("E:/demo/project-known/.agent/runs/run-122"))), \
+             patch("delegate._reserve_visible_session", return_value="visible-01"), \
+             patch("delegate._workspace_is_trusted", return_value=(True, "已信任")), \
+             patch("delegate._configure_claude_auto_permissions", return_value=(True, "configured")), \
+             patch("delegate.os.path.isdir", return_value=True), \
+             patch("visible_worker.main", return_value=0) as visible_main:
+            exit_code = delegate.launch_visible_mode(args)
+
+        self.assertEqual(exit_code, 0)
+        worker_args = visible_main.call_args.args[0]
+        self.assertNotIn("--wait-for-workspace-trust", worker_args)
+        self.assertEqual(worker_args[worker_args.index("--startup-delay") + 1], "8.0")
+        self.assertEqual(worker_args[worker_args.index("--claude") + 1], "claude --effort low")
 
     def test_launch_visible_mode_defaults_to_startup_wait_for_new_tab(self) -> None:
         args = delegate.build_parser().parse_args(
