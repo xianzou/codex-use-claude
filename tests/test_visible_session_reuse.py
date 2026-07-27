@@ -1,3 +1,4 @@
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -227,6 +228,22 @@ class VisibleSessionReuseTests(unittest.TestCase):
             completed_text,
             injected_at=1.0,
             now=10.0,
+        )
+
+        self.assertEqual(state, visible_worker._STATE_WAITING_NEXT_INSTRUCTION)
+
+    def test_completed_task_state_detects_auto_mode_prompt(self) -> None:
+        completed_text = """
+        此轮任务已完成，等待验收。
+
+        >
+        auto mode on (shift+tab to cycle) · ← for agents
+        """
+
+        state = visible_worker._classify_console_state(
+            completed_text,
+            injected_at=time.time() - 10,
+            now=time.time(),
         )
 
         self.assertEqual(state, visible_worker._STATE_WAITING_NEXT_INSTRUCTION)

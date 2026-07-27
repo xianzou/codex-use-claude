@@ -113,6 +113,7 @@ _INPUT_PROMPT_PATTERNS = (
     "? for shortcuts",
     "manual mode on",
     "accept edits on",
+    "auto mode on",
 )
 _INTERACTIVE_MENU_PATTERNS = (
     "enter to select",
