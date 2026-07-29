@@ -111,6 +111,13 @@ Before using this runtime, keep these rules straight:
    after it has observed Claude waiting for the next instruction; later tail
    refreshes must not invalidate that completed turn.
 4. `approval` and `input` are intermediate states, not final completion.
+5. When the user explicitly says Claude has completed or reported completion,
+   resolve the session's `run_id` and read its latest
+   `.agent/runs/<run_id>/turn-*.status.json` before treating a session-level
+   `Running` state as contradictory. A sidecar with
+   `phase == candidate_completed` and `waiting_for == review` is sufficient to
+   begin read-only acceptance; report that the runtime has not yet closed the
+   session, but do not ask the user to make Claude stop again.
 
 ## Visible Startup Policy
 
@@ -145,7 +152,7 @@ Pass `--claude-effort low|medium|high|xhigh|max` only when the user explicitly r
 4. For a long-running task, estimate the full path to an auditable result: initial code reading and dependency discovery, implementation, validation, and normal tool delays. Use that estimate (or the duration the user specifies) to set a finite wait window with deliberate slack, tell the user that window, and start one `wait visible` with `--wait-timeout`. Unless the user specifies otherwise, use at least 1.5 times the full-path estimate and round up. This is a waiting budget, not a promise that Claude will finish at that time.
 5. If the visible session stops for approval or user input, tell the user exactly which session is waiting.
 6. If `wait visible` reaches its timeout while the session is still running, stop waiting. Do not start another wait loop and do not try to ask Claude for a progress update: this runtime cannot inject a question into a running Claude turn. Tell the user that the visible session continues and to notify Codex after the local completion notification appears.
-7. When `wait visible` returns at `review`, summarize the result and continue acceptance in the main session.
+7. When `wait visible` returns at `review`, summarize the result and continue acceptance in the main session. If the user reports completion after a wait timeout, inspect the matching current-turn sidecar first: begin acceptance for `candidate_completed` plus `waiting_for: review`; defer only for an in-progress, input, or approval state.
 8. If acceptance fails, use `followup visible` against the same `session_id`.
 
 ## Timeout Policy
@@ -233,7 +240,7 @@ When you use this runtime, always report back these fields when available:
 - Do not assume startup success means task completion.
 - Do not claim `review` completion without the runtime's wait result.
 - Do not invent `session_id` values; read them from actual command output or session listing.
-- Prefer visible-runtime commands over ad-hoc filesystem inspection when asking "is this session done yet?"
+- Prefer visible-runtime commands for normal session tracking. When the user explicitly reports completion, inspect the matching current-turn sidecar as the authoritative task-turn handoff evidence; distinguish its phase from the runtime's session-level state in the response.
 - When in doubt, prefer one direct execution attempt over multiple exploratory setup commands.
 
 ## Example Patterns
