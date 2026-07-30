@@ -32,6 +32,9 @@ class VisibleCompletionSidecarTests(unittest.TestCase):
         self.assertIn("waiting_for='review'", prompt)
         self.assertIn("artifacts", prompt)
         self.assertIn("此轮任务已完成，等待验收。", prompt)
+        self.assertIn("从指定文件和符号开始", prompt)
+        self.assertIn("不要为了建立上下文而进行无关的全仓扫描", prompt)
+        self.assertIn("说明扩展原因和新增范围", prompt)
 
     def test_followup_prompt_includes_sidecar_write_instruction(self) -> None:
         task = TaskInfo(
@@ -51,6 +54,9 @@ class VisibleCompletionSidecarTests(unittest.TestCase):
         self.assertIn("run_id='run-001'", prompt)
         self.assertIn("turn_index=2", prompt)
         self.assertIn("此轮任务已完成，等待验收。", prompt)
+        self.assertIn("优先遵守任务正文给出的阅读范围", prompt)
+        self.assertIn("不要重新进行无关的全仓扫描", prompt)
+        self.assertIn("说明扩展原因和新增范围", prompt)
 
     def test_wait_for_worker_result_prefers_turn_sidecar_completion(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

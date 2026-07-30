@@ -221,6 +221,55 @@ The important rule is:
 
 1. Before calling Claude, the request must be turned into a concrete executable task.
 2. That task may be supplied as a path or as text passed to `--task`.
+3. The registered task must be self-contained. Do not delegate a wrapper that only tells Claude to read another task, conversation export, or context file.
+
+### Bounded Context Capsule
+
+Before delegation, transfer the main session's confirmed understanding into the task itself. Keep it short and current; do not maintain a separate long-lived project context.
+
+Use this structure when the task is more than a trivial one-line edit:
+
+```markdown
+## Current objective
+
+State the exact result Claude must produce.
+
+## Confirmed current state
+
+- Include only facts the main session has already verified.
+- Name the failing behavior, relevant symbols, and fresh baseline results.
+
+## Approved decisions and constraints
+
+- Record user-approved behavior and non-negotiable safety or compatibility rules.
+- State important exclusions so Claude does not redesign settled decisions.
+
+## Prioritized reading scope
+
+- `path/to/file.py`: `target_symbol`
+- `tests/test_file.py`: directly relevant tests
+
+## Default out-of-scope reading
+
+- List large or unrelated modules that do not need to be re-read.
+
+## Expansion rule
+
+Start with the prioritized scope. Read direct callers, imports, or tests only when a concrete dependency, compiler error, or test failure requires it. Record why the scope expanded and which extra files were read or changed.
+
+## Acceptance checks
+
+- Give exact commands and expected behavior.
+```
+
+Task preparation rules:
+
+1. Prefer confirmed facts, file paths, symbols, error output, and acceptance points over narrative history.
+2. Do not paste the full Codex conversation or broad project documentation into the task.
+3. Do not ask Claude to rediscover facts the main session has already established.
+4. Give a prioritized reading boundary, not an absolute prohibition. Claude may expand only with concrete evidence and must report the reason.
+5. For an acceptance followup, include the failed acceptance evidence and affected scope directly in the new task. Do not create a path-only indirection such as “read task-020.md”.
+6. If the main session has not inspected enough code to name a safe boundary, do one small targeted inspection first; do not replace it with a repository-wide scan.
 
 ## Session Selection Rules
 
