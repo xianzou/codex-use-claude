@@ -180,6 +180,78 @@ class VisibleSessionReuseTests(unittest.TestCase):
         self.assertFalse(visible_worker._looks_like_initial_prompt_ready(approval_text))
         self.assertFalse(visible_worker._looks_like_initial_prompt_ready(working_text))
 
+    def test_initial_prompt_ready_accepts_welcome_page_with_normal_input(self) -> None:
+        ready_text = """
+        Claude Code v2.1.220
+        Welcome back!
+        Tips for getting started
+        What's new
+        ❯ Try "fix typecheck errors"
+        auto mode on (shift+tab to cycle)
+        """
+
+        self.assertTrue(visible_worker._looks_like_initial_prompt_ready(ready_text))
+
+    def test_mark_initial_prompt_injected_persists_startup_marker(self) -> None:
+        logger = Mock()
+        meta = {"phase": "InjectingPrompt", "state": "InjectingPrompt"}
+        context = {"injected_at": None}
+
+        with patch("visible_worker.time.time", return_value=123.5):
+            visible_worker._mark_initial_prompt_injected(
+                logger,
+                "E:/tmp/status.json",
+                meta,
+                context,
+            )
+
+        self.assertEqual(context["injected_at"], 123.5)
+        self.assertEqual(meta["prompt_injected_at"], 123.5)
+        self.assertEqual(meta["phase"], visible_worker._STATE_RUNNING)
+        self.assertEqual(meta["state"], visible_worker._STATE_RUNNING)
+        written = logger.write_result.call_args.args[1]
+        self.assertEqual(written["prompt_injected_at"], 123.5)
+
+    def test_initial_prompt_requires_minimum_delay_and_ready_input(self) -> None:
+        ready_text = """
+        Claude Code v2.1.220
+        Welcome back!
+        ❯ Try "fix typecheck errors"
+        auto mode on (shift+tab to cycle)
+        """
+        trust_text = """
+        Accessing workspace:
+        Quick safety check: Is this a project you created or one you trust?
+        > 1. Yes, I trust this folder
+          2. No, exit
+        Enter to confirm
+        """
+
+        self.assertFalse(
+            visible_worker._initial_prompt_ready_after_delay(
+                ready_text,
+                started_at=100.0,
+                minimum_delay=8.0,
+                now=107.9,
+            )
+        )
+        self.assertTrue(
+            visible_worker._initial_prompt_ready_after_delay(
+                ready_text,
+                started_at=100.0,
+                minimum_delay=8.0,
+                now=108.0,
+            )
+        )
+        self.assertFalse(
+            visible_worker._initial_prompt_ready_after_delay(
+                trust_text,
+                started_at=100.0,
+                minimum_delay=8.0,
+                now=120.0,
+            )
+        )
+
     def test_wait_for_initial_prompt_ready_waits_through_trust_screen(self) -> None:
         trust_text = """
         Accessing workspace:

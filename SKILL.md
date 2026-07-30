@@ -124,9 +124,13 @@ Before using this runtime, keep these rules straight:
 For each **new** visible session, rely on the bundled runtime's defaults:
 
 1. Do not modify `.claude.json` to pre-trust a project.
-2. For an already trusted project, the runtime keeps the fixed 8-second startup injection delay.
-3. For a new or untrusted project, the runtime waits for the user to complete Claude's workspace-trust screen, then injects the initial task once a normal input box is detected.
-4. Do not add a manual startup delay or a second injection loop around the runtime.
+2. Never accept Claude workspace trust on the user's behalf. The user must manually trust a project once.
+3. For every project, inject only after both conditions hold: Claude has been running for at least 8 seconds, and a normal input box is detected. A fixed delay alone or input detection alone is insufficient.
+4. Treat the workspace trust record only as a hint for user messaging. Never inject into a trust screen; wait for the user to finish trust and for the normal input box to become stable.
+5. Startup success requires the runtime status to contain `prompt_injected_at`; opening a Claude window or seeing `state: Running` alone is not sufficient.
+6. If startup reports `PromptNotInjected` after the 20-second startup window, tell the user: the project may not be trusted; close that Claude window, run `claude` manually in the project directory, complete workspace trust, close it, and retry delegation.
+7. Do not use the absence of `turn-*.status.json` to diagnose startup injection. That sidecar is written when a Claude turn completes, so it may remain absent during a valid long-running task.
+8. Do not add a manual startup delay or a second injection loop around the runtime.
 
 ## Effort Policy
 

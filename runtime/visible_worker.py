@@ -303,7 +303,7 @@ def _parse_command(command: str) -> list[str]:
 
 
 def _normalize_console_text(text: str) -> str:
-    lines = [line.rstrip() for line in text.splitlines()]
+    lines = [line.replace("\u00a0", " ").rstrip() for line in text.splitlines()]
     return "\n".join(lines).strip().lower()
 
 
@@ -457,7 +457,6 @@ def _looks_like_initial_prompt_ready(text: str) -> bool:
     has_blocker = (
         _looks_like_waiting_for_approval(focus_tail)
         or any(pattern in focus_tail for pattern in _LOGIN_PATTERNS)
-        or any(pattern in focus_tail for pattern in _STARTUP_PATTERNS)
         or any(pattern in focus_tail for pattern in _INTERACTIVE_MENU_PATTERNS)
         or any(pattern in focus_tail for pattern in _LIVE_ACTIVITY_PATTERNS)
         or any(pattern in focus_tail for pattern in _PROMPT_ECHO_PATTERNS)
@@ -764,6 +763,18 @@ def _update_state(
     _write_status(logger, status_file, **_merge_status(meta, heartbeat_at=time.time()))
 
 
+def _mark_initial_prompt_injected(
+    logger: Logger,
+    status_file: str,
+    meta: dict[str, str | int | float],
+    context: dict[str, float | str | None],
+) -> None:
+    injected_at = time.time()
+    context["injected_at"] = injected_at
+    meta["prompt_injected_at"] = injected_at
+    _update_state(logger, status_file, meta, _STATE_RUNNING)
+
+
 def _write_turn_completion_sidecar(meta: dict[str, str | int]) -> dict[str, object] | None:
     path = str(meta.get("active_turn_status_file", ""))
     if not path:
@@ -971,12 +982,41 @@ def _inject_prompt(prompt: str, delay: float) -> None:
         _send_console_enter()
 
 
-def _wait_for_initial_prompt_ready(proc: subprocess.Popen, stop_evt: threading.Event) -> bool:
-    """等待新项目完成工作区信任并回到 Claude 正常输入框。"""
+def _initial_prompt_ready_after_delay(
+    text: str,
+    *,
+    started_at: float,
+    minimum_delay: float,
+    now: float,
+) -> bool:
+    return bool(
+        (now - started_at) >= max(0.0, minimum_delay)
+        and _looks_like_initial_prompt_ready(text)
+    )
+
+
+def _wait_for_initial_prompt_ready(
+    proc: subprocess.Popen,
+    stop_evt: threading.Event,
+    *,
+    minimum_delay: float = 0.0,
+    timeout: float | None = None,
+) -> bool:
+    """等待最短稳定时间结束且 Claude 正常输入框可用。"""
+    started_at = time.monotonic()
+    deadline = started_at + max(0.0, timeout) if timeout is not None else None
     while proc.poll() is None and not stop_evt.is_set():
+        now = time.monotonic()
+        if deadline is not None and now >= deadline:
+            return False
         try:
             snapshot = _read_console_tail_snapshot()
-            if _looks_like_initial_prompt_ready(str(snapshot.get("text", ""))):
+            if _initial_prompt_ready_after_delay(
+                str(snapshot.get("text", "")),
+                started_at=started_at,
+                minimum_delay=minimum_delay,
+                now=now,
+            ):
                 return True
         except Exception:
             # Console 临时不可读时继续轮询，不能把异常误判为就绪。
@@ -1026,6 +1066,7 @@ def run(args: argparse.Namespace) -> int:
         "latest_summary": "",
         "latest_artifacts": "",
         "waiting_for": "",
+        "prompt_injected_at": 0.0,
         "phase": "Starting",
         "state": "Starting",
     }
@@ -1049,10 +1090,11 @@ def run(args: argparse.Namespace) -> int:
     print(f"[visible] task    : {task.task_path}", flush=True)
     print(f"[visible] claude  : {args.claude}", flush=True)
     print("=" * 60, flush=True)
-    if args.wait_for_workspace_trust:
-        print("[visible] Phase 2: 新工作区会先等待你在 Claude 中完成信任；输入框出现后自动注入任务一次。", flush=True)
-    else:
-        print("[visible] Phase 2: 已信任工作区按启动延迟自动注入任务提示；若失败可手动兜底。", flush=True)
+    print(
+        f"[visible] Phase 2: 至少等待 {args.startup_delay:g}s，且检测到正常输入框后才自动注入；"
+        f"{args.detect_window:g}s 内未就绪则提示手动信任。",
+        flush=True,
+    )
     print("", flush=True)
 
     try:
@@ -1081,20 +1123,22 @@ def run(args: argparse.Namespace) -> int:
         ).start()
 
         try:
-            if args.wait_for_workspace_trust:
-                print("[visible] 等待 Claude 工作区信任完成…", flush=True)
-                if not _wait_for_initial_prompt_ready(proc, stop_evt):
-                    print("[visible] Claude 在工作区信任完成前退出，未注入任务。", flush=True)
-                else:
-                    _update_state(logger, args.status_file, meta, "InjectingPrompt")
-                    _inject_prompt(initial_prompt, 0.0)
-                    context["injected_at"] = time.time()
-                    _update_state(logger, args.status_file, meta, _STATE_RUNNING)
+            print("[visible] 等待 Claude 输入框稳定并满足最短启动延迟…", flush=True)
+            if not _wait_for_initial_prompt_ready(
+                proc,
+                stop_evt,
+                minimum_delay=args.startup_delay,
+                timeout=args.detect_window,
+            ):
+                print(
+                    "[visible] 启动窗口内未确认可注入输入框。项目可能未信任；"
+                    "请关闭窗口，手动运行 claude 完成信任后重试。",
+                    flush=True,
+                )
             else:
                 _update_state(logger, args.status_file, meta, "InjectingPrompt")
-                _inject_prompt(initial_prompt, args.startup_delay)
-                context["injected_at"] = time.time()
-                _update_state(logger, args.status_file, meta, _STATE_RUNNING)
+                _inject_prompt(initial_prompt, 0.0)
+                _mark_initial_prompt_injected(logger, args.status_file, meta, context)
         except Exception as inject_exc:
             _update_state(logger, args.status_file, meta, _STATE_RUNNING)
             print(f"[visible] 自动注入失败，请手动粘贴任务提示：{inject_exc!r}", flush=True)

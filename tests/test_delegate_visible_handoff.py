@@ -756,6 +756,7 @@ delegate._upsert_visible_session(
                     "task_path": "E:/demo/.agent/tasks/task-120.md",
                     "state": "Running",
                     "phase": "Running",
+                    "prompt_injected_at": time.time(),
                     "heartbeat_at": time.time(),
                     "active_task_id": "120",
                     "active_task_path": "E:/demo/.agent/tasks/task-120.md",
@@ -767,8 +768,43 @@ delegate._upsert_visible_session(
                 exit_code = delegate._wait_for_visible_session_ready(result_file, status_file)
 
             self.assertEqual(exit_code, 0)
-            self.assertIn("visible 会话已稳定启动", print_block.call_args.kwargs["summary"])
+            self.assertIn("完成首轮任务注入", print_block.call_args.kwargs["summary"])
             self.assertEqual(print_block.call_args.kwargs["extra"]["Session"], "visible-01")
+            self.assertIn("PromptInjectedAt", print_block.call_args.kwargs["extra"])
+
+    def test_wait_for_visible_session_ready_warns_when_prompt_not_injected(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            logger = Logger()
+            result_file = str(Path(tmp) / "result.json")
+            status_file = str(Path(tmp) / "status.json")
+            logger.write_result(
+                status_file,
+                {
+                    "pid": 12345,
+                    "claude_pid": 22345,
+                    "session_id": "visible-01",
+                    "run_id": "run-121",
+                    "task_id": "121",
+                    "task_path": "E:/demo/.agent/tasks/task-121.md",
+                    "state": "Running",
+                    "phase": "Running",
+                    "prompt_injected_at": 0,
+                    "heartbeat_at": time.time(),
+                    "active_task_id": "121",
+                    "active_task_path": "E:/demo/.agent/tasks/task-121.md",
+                },
+            )
+
+            with patch("delegate._CHILD_STARTUP_GRACE", 0.01), \
+                 patch("delegate._pid_is_alive", return_value=True), \
+                 patch("delegate._print_result_block") as print_block:
+                exit_code = delegate._wait_for_visible_session_ready(result_file, status_file)
+
+            self.assertEqual(exit_code, 2)
+            self.assertIn("未确认首轮任务注入", print_block.call_args.kwargs["summary"])
+            self.assertIn("手动运行 claude 完成一次信任", print_block.call_args.kwargs["summary"])
+            self.assertEqual(print_block.call_args.kwargs["extra"]["State"], "PromptNotInjected")
+            self.assertTrue(Path(status_file).exists())
 
     def test_launch_visible_mode_with_session_id_reuses_target_session(self) -> None:
         args = delegate.build_parser().parse_args(

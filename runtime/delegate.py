@@ -1118,6 +1118,7 @@ def _wait_for_visible_session_ready(result_file: str, status_file: str) -> int:
         heartbeat_at = float(status.get("heartbeat_at", 0) or 0)
         heartbeat_age = time.time() - heartbeat_at if heartbeat_at else float("inf")
         state = _visible_status_state(status)
+        prompt_injected_at = float(status.get("prompt_injected_at", 0) or 0)
         task_id = str(status.get("active_task_id") or status.get("task_id", ""))
         task_path = str(status.get("active_task_path") or status.get("task_path", ""))
 
@@ -1161,22 +1162,57 @@ def _wait_for_visible_session_ready(result_file: str, status_file: str) -> int:
             )
             logger.delete_result(status_file)
             return 1
-        if state not in _VISIBLE_STARTUP_TRANSIENT_STATES and claude_pid > 0:
+        if (
+            state not in _VISIBLE_STARTUP_TRANSIENT_STATES
+            and claude_pid > 0
+            and prompt_injected_at > 0
+        ):
             _print_result_block(
                 exit_code=0,
                 duration=time.monotonic() - start_at,
                 task_id=task_id,
-                summary="visible 会话已稳定启动，主会话先行交接返回；后续请通过 --list-visible-sessions 跟踪进度，或使用 --session-id 继续 followup。",
+                summary="visible 会话已启动并完成首轮任务注入，主会话可继续跟踪进度。",
                 extra={
                     "State": state or "Running",
                     "TaskPath": task_path,
                     "Session": str(status.get("session_id", "")),
                     "RunId": str(status.get("run_id", "")),
+                    "PromptInjectedAt": str(prompt_injected_at),
                 },
             )
             return 0
 
         time.sleep(0.5)
+
+    final_status = logger.read_result(status_file) or {}
+    final_child_pid = int(final_status.get("pid", 0) or 0)
+    final_claude_pid = int(final_status.get("claude_pid", 0) or 0)
+    final_prompt_injected_at = float(final_status.get("prompt_injected_at", 0) or 0)
+    if (
+        saw_status
+        and final_prompt_injected_at <= 0
+        and _pid_is_alive(final_child_pid)
+        and final_claude_pid > 0
+    ):
+        task_id = str(final_status.get("active_task_id") or final_status.get("task_id", ""))
+        task_path = str(final_status.get("active_task_path") or final_status.get("task_path", ""))
+        _print_result_block(
+            exit_code=2,
+            duration=time.monotonic() - start_at,
+            task_id=task_id,
+            summary=(
+                f"visible 会话已打开，但 {_CHILD_STARTUP_GRACE:.0f} 秒内未确认首轮任务注入。"
+                "项目可能尚未被 Claude 信任；请关闭该窗口，在项目目录手动运行 claude 完成一次信任，"
+                "关闭后重新委托。"
+            ),
+            extra={
+                "State": "PromptNotInjected",
+                "TaskPath": task_path,
+                "Session": str(final_status.get("session_id", "")),
+                "RunId": str(final_status.get("run_id", "")),
+            },
+        )
+        return 2
 
     _print_result_block(
         exit_code=1,
